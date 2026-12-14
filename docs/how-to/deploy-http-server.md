@@ -46,7 +46,7 @@ Because the container requires zero GPU and ~15 MB RAM, it deploys directly to *
 
 GitHub Releases (`.github/workflows/server-release.yml`) publish static `+crt-static` Linux `musl` binaries for both **`x86_64`** and **`aarch64`** (AWS Lambda Graviton):
 
-- `sculta-linux-{x86_64,aarch64}-musl.tar.gz` — standalone `sculta` CLI
+- `sculta-linux-{x86_64,aarch64}-musl.tar.gz` — standalone `sculta` CLI and `sculta-mcp` stdio MCP server
 - `sculta-server-linux-{x86_64,aarch64}-musl.tar.gz` — standalone `sculta-server` HTTP worker
 - `sculta-sandbox-linux-{x86_64,aarch64}.zip` — single-file offline kit (`sculta` + [`sandbox/sculta.py`](../../sandbox/sculta.py) + `SKILL.md`)
 
