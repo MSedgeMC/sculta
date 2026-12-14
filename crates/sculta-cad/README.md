@@ -13,6 +13,8 @@ Core analytic B-Rep STEP AP214 **export** remains built into `sculta-core` (`scu
 | `params` | Bidirectional parametric schema extraction for `.sculta` scripts (turns top-level scalar declarations + optional `# [min..max, step=s] unit: Label` comments into slider specs, bounded override evaluation, and variant drift diffs). |
 | `spatial` | Point-at-the-part analytic surface probing (`Plane`, `Cylinder` bore/boss diameter & axis, `Cone`, `Sphere`, `Torus`) and persistent Named Spot anchor verification (`on_surface` / `drifted` / `detached`) across parametric rebuilds. |
 
+STEP import treats the file as untrusted: knot multiplicities from `B_SPLINE_SURFACE_WITH_KNOTS` are summed with overflow checks and bounded by the control net and degree before any knot vector is allocated, so a crafted file cannot force a multi-GB allocation.
+
 ---
 
 ## Build & Run

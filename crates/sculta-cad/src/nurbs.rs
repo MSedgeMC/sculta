@@ -132,8 +132,20 @@ impl NurbsSurface {
         ctrl_pts: Vec<Vec<Vec3>>,
         weights: Option<Vec<Vec<f64>>>,
     ) -> Result<Self> {
-        let knots_u = expand_step_knots(mults_u, unique_knots_u)?;
-        let knots_v = expand_step_knots(mults_v, unique_knots_v)?;
+        let nu = ctrl_pts.len();
+        let nv = ctrl_pts.first().map_or(0, Vec::len);
+        if nu < 2 || nv < 2 || degree_u == 0 || degree_u >= nu || degree_v == 0 || degree_v >= nv
+        {
+            return Err(CadError::Nurbs(format!(
+                "invalid NURBS degrees ({degree_u}, {degree_v}) for control net {nu}×{nv}"
+            )));
+        }
+        // A valid knot vector has exactly `n_ctrl + degree + 1` entries, so the
+        // multiplicities are bounded before anything is allocated.
+        let max_u = nu + degree_u + 1;
+        let max_v = nv + degree_v + 1;
+        let knots_u = expand_step_knots(mults_u, unique_knots_u, max_u, "U")?;
+        let knots_v = expand_step_knots(mults_v, unique_knots_v, max_v, "V")?;
         Self::new(degree_u, degree_v, knots_u, knots_v, ctrl_pts, weights)
     }
 
@@ -310,13 +322,32 @@ impl NurbsSurface {
     }
 }
 
-fn expand_step_knots(mults: &[usize], unique: &[f64]) -> Result<Vec<f64>> {
+fn expand_step_knots(
+    mults: &[usize],
+    unique: &[f64],
+    max_len: usize,
+    direction: &str,
+) -> Result<Vec<f64>> {
     if mults.len() != unique.len() || mults.is_empty() {
         return Err(CadError::Nurbs(
             "STEP knot multiplicities and knot values must be non-empty with equal length".into(),
         ));
     }
-    let total: usize = mults.iter().sum();
+    // `total` comes straight from the file, so never trust it for an allocation:
+    // checked sum, then the exact bound implied by the control net and degree.
+    let mut total = 0usize;
+    for &m in mults {
+        total = total.checked_add(m).ok_or_else(|| {
+            CadError::Nurbs(format!(
+                "STEP {direction} knot multiplicities overflow while expanding"
+            ))
+        })?;
+    }
+    if total > max_len {
+        return Err(CadError::Nurbs(format!(
+            "STEP {direction} knot multiplicities expand to {total} knots, exceeding the {max_len} allowed by the control net and degree"
+        )));
+    }
     let mut out = Vec::with_capacity(total);
     for (&m, &k) in mults.iter().zip(unique.iter()) {
         for _ in 0..m {
@@ -416,4 +447,71 @@ fn basis_and_first_deriv(span: usize, u: f64, p: usize, knots: &[f64]) -> (Vec<f
         d_vals[r] = pf * d;
     }
     (n_vals, d_vals)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn quad_net() -> Vec<Vec<Vec3>> {
+        vec![
+            vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0)],
+            vec![Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 0.0)],
+        ]
+    }
+
+    #[test]
+    fn step_knot_multiplicities_that_overflow_are_rejected() {
+        let err = NurbsSurface::from_step_knots(
+            1,
+            1,
+            &[usize::MAX, 1],
+            &[0.0, 1.0],
+            &[2, 2],
+            &[0.0, 1.0],
+            quad_net(),
+            None,
+        )
+        .expect_err("overflowing knot multiplicity must be rejected");
+        assert!(
+            err.to_string().contains("overflow"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn step_knot_multiplicities_above_the_control_net_bound_are_rejected() {
+        let err = NurbsSurface::from_step_knots(
+            1,
+            1,
+            &[1_000_000, 1_000_000],
+            &[0.0, 1.0],
+            &[2, 2],
+            &[0.0, 1.0],
+            quad_net(),
+            None,
+        )
+        .expect_err("oversized knot multiplicity must be rejected");
+        assert!(
+            err.to_string().contains("exceeding the 4 allowed"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn valid_step_knot_multiplicities_still_expand() {
+        let surface = NurbsSurface::from_step_knots(
+            1,
+            1,
+            &[2, 2],
+            &[0.0, 1.0],
+            &[2, 2],
+            &[0.0, 1.0],
+            quad_net(),
+            None,
+        )
+        .expect("valid clamped bilinear STEP knots");
+        assert_eq!(surface.knots_u, vec![0.0, 0.0, 1.0, 1.0]);
+        assert_eq!(surface.knots_v, vec![0.0, 0.0, 1.0, 1.0]);
+    }
 }
