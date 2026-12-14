@@ -418,6 +418,38 @@ fn step_import_reports_skipped_faces_and_open_solids() {
 }
 
 #[test]
+fn step_import_bounds_nurbs_knot_multiplicities() {
+    let mut scene = Scene::new();
+    eval_script(
+        &mut scene,
+        Dialect::Pipe,
+        "units(\"mm\")\nb = box(20, 30, 40)",
+    )
+    .expect("eval script");
+    let good = String::from_utf8(scene.export_scene_bytes("step").expect("export STEP")).unwrap();
+
+    // Replace one PLANE with a B_SPLINE_SURFACE_WITH_KNOTS that claims a billion knots.
+    // The importer must refuse the expansion instead of allocating it.
+    let at = good.find("=PLANE(").expect("PLANE entity");
+    let start = good[..at].rfind('#').expect("entity id");
+    let id = &good[start + 1..at];
+    let end = at + good[at..].find(';').expect("statement end") + 1;
+    let crafted = format!(
+        "#{id}=B_SPLINE_SURFACE_WITH_KNOTS(X,1,1,((#999990,#999991),(#999992,#999993)),\
+         .UNSPECIFIED.,.F.,.F.,.F.,(1000000000),(2),(0.,1.),(0.,1.),.UNSPECIFIED.);\n\
+         #999990=CARTESIAN_POINT(X,(0.,0.,0.));\n\
+         #999991=CARTESIAN_POINT(X,(1.,0.,0.));\n\
+         #999992=CARTESIAN_POINT(X,(0.,1.,0.));\n\
+         #999993=CARTESIAN_POINT(X,(1.,1.,0.));\n"
+    );
+    let hostile = format!("{}{}{}", &good[..start], crafted, &good[end..]);
+    let imported = import_step_bytes(hostile.as_bytes()).expect("import STEP");
+    assert!(!imported.is_watertight());
+    assert_eq!(imported.skipped_faces.get("BSplineSurface"), Some(&1));
+}
+
+
+#[test]
 fn mcp_root_limits_reads_writes_and_load() {
     use std::path::PathBuf;
     let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))

@@ -197,7 +197,7 @@ Sculta exports `.3mf` for slicers. To load the geometry back into Sculta at the 
 | Vertex colors (`COLOR_0`) | Yes | Yes, for parts that have them | `\| vcolor(...)` paints per-corner colors. Moving, rotating, scaling, `smooth()`, `mirror()`, `decimate()` and booleans (`add`, `cut`, `intersect`) preserve them. Booleans interpolate colors on split faces. Faces from an unpainted part keep their material color. |
 | Skeletons, skin weights (`JOINTS_0`/`WEIGHTS_0`), morph targets, animations, cameras & lights | Dropped | Not exported | Handled downstream in Blender or dedicated companion tools. |
 
-Import safety budgets (`crates/sculta-core/src/import.rs`): 32 MB max file size, 200,000 faces per import, 4,096 mesh instances, and 16,384 node visits.
+Import safety budgets (`crates/sculta-core/src/import.rs`): 32 MB max file size, 200,000 faces per import, 4,096 mesh instances, and 16,384 node visits. The opt-in `sculta-cad` STEP importer likewise refuses knot vectors longer than the control net and degree allow, so a crafted `B_SPLINE_SURFACE_WITH_KNOTS` multiplicity cannot force a multi-GB allocation.
 
 Sculta-Pipe allows 512 items per `range()`, 8,192 comprehension steps and 2,048 macro calls per evaluation. The default statement limit is 4,096 (1,024 on the server). Macro calls can nest 16 deep. The parser allows 128 levels, or about 63 nested brackets or calls.
 

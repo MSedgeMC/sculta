@@ -132,8 +132,15 @@ impl NurbsSurface {
         ctrl_pts: Vec<Vec<Vec3>>,
         weights: Option<Vec<Vec<f64>>>,
     ) -> Result<Self> {
-        let knots_u = expand_step_knots(mults_u, unique_knots_u)?;
-        let knots_v = expand_step_knots(mults_v, unique_knots_v)?;
+        // A STEP file is untrusted input: it can claim any multiplicity, so bound the
+        // expansion by the knot count the control net and degree can actually use before
+        // allocating. A valid direction has exactly n_ctrl + degree + 1 knots.
+        let nu = ctrl_pts.len();
+        let nv = ctrl_pts.first().map_or(0, Vec::len);
+        let max_u = nu.saturating_add(degree_u.min(nu)).saturating_add(1);
+        let max_v = nv.saturating_add(degree_v.min(nv)).saturating_add(1);
+        let knots_u = expand_step_knots(mults_u, unique_knots_u, max_u)?;
+        let knots_v = expand_step_knots(mults_v, unique_knots_v, max_v)?;
         Self::new(degree_u, degree_v, knots_u, knots_v, ctrl_pts, weights)
     }
 
@@ -310,13 +317,25 @@ impl NurbsSurface {
     }
 }
 
-fn expand_step_knots(mults: &[usize], unique: &[f64]) -> Result<Vec<f64>> {
+/// Expand STEP knot multiplicities into a full knot vector, refusing a total the control
+/// net and degree cannot use or a total that does not fit in `usize`.
+fn expand_step_knots(mults: &[usize], unique: &[f64], max_len: usize) -> Result<Vec<f64>> {
     if mults.len() != unique.len() || mults.is_empty() {
         return Err(CadError::Nurbs(
             "STEP knot multiplicities and knot values must be non-empty with equal length".into(),
         ));
     }
-    let total: usize = mults.iter().sum();
+    let mut total = 0usize;
+    for &m in mults {
+        total = total.checked_add(m).ok_or_else(|| {
+            CadError::Nurbs("STEP knot multiplicity total overflows the knot count".into())
+        })?;
+    }
+    if total > max_len {
+        return Err(CadError::Nurbs(format!(
+            "STEP knot multiplicity total {total} exceeds the {max_len} knots the control net and degree allow"
+        )));
+    }
     let mut out = Vec::with_capacity(total);
     for (&m, &k) in mults.iter().zip(unique.iter()) {
         for _ in 0..m {
@@ -416,4 +435,50 @@ fn basis_and_first_deriv(span: usize, u: f64, p: usize, knots: &[f64]) -> (Vec<f
         d_vals[r] = pf * d;
     }
     (n_vals, d_vals)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bilinear_net() -> Vec<Vec<Vec3>> {
+        vec![
+            vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0)],
+            vec![Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 0.0)],
+        ]
+    }
+
+    #[test]
+    fn step_knot_multiplicities_are_bounded_by_the_control_net() {
+        // A STEP file can claim any multiplicity; a 2x2 net of degree 1 uses 4 knots per
+        // direction, so a million must be refused before it is allocated.
+        let err = NurbsSurface::from_step_knots(
+            1,
+            1,
+            &[1_000_000],
+            &[0.0],
+            &[2, 2],
+            &[0.0, 1.0],
+            bilinear_net(),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("exceeds"), "{err}");
+    }
+
+    #[test]
+    fn step_knot_multiplicity_sum_overflow_is_an_error() {
+        let err = NurbsSurface::from_step_knots(
+            1,
+            1,
+            &[1, usize::MAX],
+            &[0.0, 1.0],
+            &[2, 2],
+            &[0.0, 1.0],
+            bilinear_net(),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("overflows"), "{err}");
+    }
 }
