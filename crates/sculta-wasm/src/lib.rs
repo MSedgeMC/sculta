@@ -2,13 +2,13 @@
 //! Build with:
 //!   cargo build --release --target wasm32-unknown-unknown --manifest-path crates/sculta-wasm/Cargo.toml
 
-use sculta_core::{MeshInvariants, Scene};
+use sculta_core::Scene;
 use sculta_lang::{eval_script_with_unit, spec_topic, Dialect, SPEC_COMPACT, SPEC_PIPE, SPEC_PIPE_GBNF};
 use serde_json::json;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
-/// ABI capability for the explicit Boolean approximation reporting policy.
+/// Lets the JavaScript side recognise a module that refuses or reports shifted Booleans.
 #[no_mangle]
 pub extern "C" fn sculta_boolean_nudge_policy_version() -> u32 {
     2
@@ -210,6 +210,49 @@ pub unsafe extern "C" fn sculta_session_set_unit(
     })
 }
 
+/// Set the chord tolerance for a session (max radial chord error in model units).
+/// Pass empty string to disable.
+///
+/// # Safety
+///
+/// When chord_tol_len > 0, chord_tol_ptr must be valid for reads of chord_tol_len bytes.
+/// The string must parse as a positive finite f64.
+#[no_mangle]
+pub unsafe extern "C" fn sculta_session_set_chord_tol(
+    id: u32,
+    chord_tol_ptr: *const u8,
+    chord_tol_len: usize,
+) -> u32 {
+    let tol_str = if chord_tol_len == 0 || chord_tol_ptr.is_null() {
+        String::new()
+    } else {
+        // SAFETY: Caller upholds the # Safety contract for chord_tol_ptr/chord_tol_len.
+        match unsafe { read_utf8(chord_tol_ptr, chord_tol_len) } {
+            Ok(s) => s,
+            Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
+        }
+    };
+    let result = STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        let Some(scene) = s.sessions.get_mut(&id) else {
+            return s.set_err(format!("invalid session id {id}"));
+        };
+        if tol_str.is_empty() {
+            scene.set_chord_tol(None);
+            s.set_ok_str("disabled")
+        } else {
+            match tol_str.parse::<f64>() {
+                Ok(tol) if tol.is_finite() && tol > 0.0 => {
+                    scene.set_chord_tol(Some(tol));
+                    s.set_ok_str(&format!("{tol}"))
+                }
+                _ => return s.set_err("chord_tol must be a positive finite number"),
+            }
+        }
+    });
+    result
+}
+
 #[no_mangle]
 pub extern "C" fn sculta_session_free(id: u32) {
     STATE.with(|st| {
@@ -378,12 +421,18 @@ pub extern "C" fn sculta_session_sync_status(id: u32) -> u32 {
         let Some(scene) = s.sessions.get(&id) else {
             return s.set_err(format!("invalid session id {id}"));
         };
+        let (_, omitted_parts, omitted_count) = scene
+            .implicit_single_export_omitted()
+            .unwrap_or(("", Vec::new(), 0));
         let payload = json!({
             "rev": scene.revision(),
             "stale_render": scene.is_stale_since_render(),
             "stale_export": scene.is_stale_since_export(),
             "parts": scene.part_names().len(),
+            "instances": scene.total_instance_count(),
             "last_part": scene.last_part_name(),
+            "omitted_parts": omitted_parts,
+            "omitted_count": omitted_count,
             "text": scene.sync_status(false).unwrap_or_default(),
             "consumed_helpers": scene.consumed_helper_names(),
         })
@@ -395,15 +444,30 @@ pub extern "C" fn sculta_session_sync_status(id: u32) -> u32 {
 /// Run deterministic Layer A craftsmanship lint + pairwise contact graph; returns JSON report with `text`.
 #[no_mangle]
 pub extern "C" fn sculta_session_lint(id: u32, include_raw_box: u32) -> u32 {
+    sculta_session_lint_profile(id, include_raw_box, 0)
+}
+
+/// Like [`sculta_session_lint`], with lint profile code (`0` = general, `1` = mechanical, `2` = print, `3` = visual) (#859).
+#[no_mangle]
+pub extern "C" fn sculta_session_lint_profile(id: u32, include_raw_box: u32, profile: u32) -> u32 {
     STATE.with(|st| {
         let mut s = st.borrow_mut();
         let Some(scene) = s.sessions.get(&id) else {
             return s.set_err(format!("invalid session id {id}"));
         };
-        let opts = sculta_core::LintOptions {
-            include_raw_box: include_raw_box != 0,
-            ..Default::default()
+        let lint_profile = match profile {
+            0 => sculta_core::LintProfile::General,
+            1 => sculta_core::LintProfile::Mechanical,
+            2 => sculta_core::LintProfile::Print,
+            3 => sculta_core::LintProfile::Visual,
+            other => {
+                return s.set_err(format!(
+                    "unknown lint profile code {other} (expected 0=general, 1=mechanical, 2=print, 3=visual)"
+                ));
+            }
         };
+        let mut opts = sculta_core::LintOptions::for_profile(lint_profile);
+        opts.include_raw_box = include_raw_box != 0;
         let rep = scene.lint(opts);
         let payload = json!({
             "clean": rep.clean,
@@ -458,8 +522,9 @@ pub unsafe extern "C" fn sculta_session_tx(
                 let tag = tag_opt.as_deref().unwrap_or("default");
                 scene.checkpoint(tag);
                 Ok(format!(
-                    "OK checkpoint '{tag}' saved (parts={})",
-                    scene.part_names().len()
+                    "OK checkpoint '{tag}' saved (parts={}, rev=r{})",
+                    scene.part_names().len(),
+                    scene.revision()
                 ))
             }
             "rollback" => {
@@ -532,7 +597,7 @@ pub unsafe extern "C" fn sculta_session_export(
                 Err(e) => s.set_err(e.to_string()),
             };
         }
-        let mesh = match scene.merged_mesh(part_opt.as_deref()) {
+        let mesh = match scene.mesh_view(part_opt.as_deref()) {
             Ok(m) => m,
             Err(e) => return s.set_err(e.to_string()),
         };
@@ -547,7 +612,7 @@ pub unsafe extern "C" fn sculta_session_export(
                 sculta_core::render::render_blueprint_svg_string_with_unit(&mesh, title, scene.unit)
                     .map(|svg| svg.into_bytes())
             }
-            other => scene.export_mesh_bytes(&mesh, other),
+            fmt => scene.export_mesh_bytes(&mesh, fmt),
         };
         match bytes_res {
             Ok(bytes) => {
@@ -649,7 +714,7 @@ pub unsafe extern "C" fn sculta_session_export_png_view(
         let Some(scene) = s.sessions.get(&id) else {
             return s.set_err(format!("invalid session id {id}"));
         };
-        let mesh = match scene.merged_mesh(part_opt.as_deref()) {
+        let mesh = match scene.mesh_view(part_opt.as_deref()) {
             Ok(m) => m,
             Err(e) => return s.set_err(e.to_string()),
         };
@@ -696,12 +761,139 @@ pub unsafe extern "C" fn sculta_session_export_view_png(
     view_len: usize,
     is_scene: u32,
 ) -> u32 {
+    // SAFETY: The caller's guarantees are the ones that the callee asks for.
+    unsafe {
+        sculta_session_export_view_png_opts(
+            id, part_ptr, part_len, size, view_ptr, view_len, is_scene, 0, 0, 1,
+        )
+    }
+}
+
+/// Shaded preview in the unit of `scene`. The flags ask for a transparent background and for no
+/// labels; as in the whole C interface, any value but zero means yes.
+fn preview_options(
+    scene: &sculta_core::Scene,
+    flags: [u32; 2],
+) -> sculta_core::render::PreviewOptions {
+    let [transparent, hide_labels] = flags.map(|flag| flag != 0);
+    sculta_core::render::PreviewOptions {
+        transparent,
+        hide_labels,
+        unit_label: Some(scene.unit.symbol()),
+        ..Default::default()
+    }
+}
+
+/// Render a named view with explicit background, label, and diagnostic mode (`shaded|section|wire|scale`).
+/// `transparent`, `hide_labels` and `mark_rendered` are flags: any value but zero means yes.
+///
+/// # Safety
+///
+/// Each pointer whose length is not zero must be valid for reads of that many bytes.
+#[no_mangle]
+pub unsafe extern "C" fn sculta_session_export_view_png_mode(
+    id: u32,
+    part_ptr: *const u8,
+    part_len: usize,
+    size: u32,
+    view_ptr: *const u8,
+    view_len: usize,
+    mode_ptr: *const u8,
+    mode_len: usize,
+    is_scene: u32,
+    transparent: u32,
+    hide_labels: u32,
+    mark_rendered: u32,
+) -> u32 {
+    // SAFETY: Caller upholds the `# Safety` contract for pointer/length pairs.
+    let part_opt = match unsafe { read_utf8(part_ptr, part_len) } {
+        Ok(s) if !s.is_empty() => Some(s),
+        Ok(_) => None,
+        Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
+    };
+    if is_scene != 0 && part_opt.is_some() {
+        return STATE.with(|st| {
+            st.borrow_mut()
+                .set_err("Choose 'part' or 'scene=true' for export, not both")
+        });
+    }
+    // SAFETY: Caller upholds the `# Safety` contract for pointer/length pairs.
+    let view = match unsafe { read_utf8(view_ptr, view_len) } {
+        Ok(s) if !s.trim().is_empty() => s.trim().to_string(),
+        Ok(_) => "quad".to_string(),
+        Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
+    };
+    // SAFETY: Caller upholds the `# Safety` contract for pointer/length pairs.
+    let mode_raw = match unsafe { read_utf8(mode_ptr, mode_len) } {
+        Ok(s) if !s.trim().is_empty() => s.trim().to_string(),
+        Ok(_) => "shaded".to_string(),
+        Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
+    };
+    let mode = match sculta_core::RenderMode::parse(&mode_raw) {
+        Ok(m) => m,
+        Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
+    };
+    STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        let Some(scene) = s.sessions.get_mut(&id) else {
+            return s.set_err(format!("invalid session id {id}"));
+        };
+        let sz = if size == 0 { 512 } else { size as usize };
+        let mesh = if is_scene != 0 {
+            scene.scene_mesh_view()
+        } else {
+            scene.mesh_view(part_opt.as_deref())
+        };
+        let options = sculta_core::render::PreviewOptions {
+            mode,
+            ..preview_options(scene, [transparent, hide_labels])
+        };
+        let res = mesh.and_then(|mesh| {
+            sculta_core::render::render_view_png_with_options(&mesh, sz, &view, options)
+                .map_err(sculta_core::SceneError::OpFailed)
+        });
+        match res {
+            Ok(bytes) => {
+                if mark_rendered != 0 {
+                    scene.mark_rendered();
+                }
+                s.set_ok_bytes(bytes)
+            }
+            Err(e) => s.set_err(e.to_string()),
+        }
+    })
+}
+
+/// Render a named view with explicit background and labels. The flags work as in the `_mode` form.
+///
+/// # Safety
+///
+/// Each pointer whose length is not zero must be valid for reads of that many bytes.
+#[no_mangle]
+pub unsafe extern "C" fn sculta_session_export_view_png_opts(
+    id: u32,
+    part_ptr: *const u8,
+    part_len: usize,
+    size: u32,
+    view_ptr: *const u8,
+    view_len: usize,
+    is_scene: u32,
+    transparent: u32,
+    hide_labels: u32,
+    mark_rendered: u32,
+) -> u32 {
     // SAFETY: Caller upholds the `# Safety` contract for `part_ptr`/`part_len`.
     let part_opt = match unsafe { read_utf8(part_ptr, part_len) } {
         Ok(s) if !s.is_empty() => Some(s),
         Ok(_) => None,
         Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
     };
+    if is_scene != 0 && part_opt.is_some() {
+        return STATE.with(|st| {
+            st.borrow_mut()
+                .set_err("Choose 'part' or 'scene=true' for export, not both")
+        });
+    }
     // SAFETY: Caller upholds the `# Safety` contract for `view_ptr`/`view_len`.
     let view = match unsafe { read_utf8(view_ptr, view_len) } {
         Ok(s) if !s.trim().is_empty() => s.trim().to_string(),
@@ -714,14 +906,20 @@ pub unsafe extern "C" fn sculta_session_export_view_png(
             return s.set_err(format!("invalid session id {id}"));
         };
         let sz = if size == 0 { 512 } else { size as usize };
+        let options = preview_options(scene, [transparent, hide_labels]);
         let res = if is_scene != 0 {
-            scene.render_preview_scene_view_bytes(sz, &view)
+            scene.render_scene_preview(sz, &view, options, sculta_core::render::PreviewFormat::Png)
         } else {
-            scene.render_preview_view_bytes(part_opt.as_deref(), sz, &view)
+            scene.mesh_view(part_opt.as_deref()).and_then(|mesh| {
+                sculta_core::render::render_view_png_with_options(&mesh, sz, &view, options)
+                    .map_err(sculta_core::SceneError::OpFailed)
+            })
         };
         match res {
             Ok(bytes) => {
-                scene.mark_rendered();
+                if mark_rendered != 0 {
+                    scene.mark_rendered();
+                }
                 s.set_ok_bytes(bytes)
             }
             Err(e) => s.set_err(e.to_string()),
@@ -813,12 +1011,11 @@ pub unsafe extern "C" fn sculta_session_invariants(
         let Some(scene) = s.sessions.get(&id) else {
             return s.set_err(format!("invalid session id {id}"));
         };
-        let mesh = match scene.merged_mesh(part_opt.as_deref()) {
-            Ok(m) => m,
+        let (_, inv) = match scene.mesh_view_with_invariants(part_opt.as_deref()) {
+            Ok(view) => view,
             Err(e) => return s.set_err(e.to_string()),
         };
-        let inv = MeshInvariants::compute(&mesh);
-        let payload = serde_json::to_string(&inv)
+        let payload = serde_json::to_string(inv.as_ref())
             .unwrap_or_else(|e| json!({ "error": e.to_string() }).to_string());
         s.set_ok_str(payload)
     })
@@ -846,9 +1043,9 @@ pub unsafe extern "C" fn sculta_session_features(
         let Some(scene) = s.sessions.get(&id) else {
             return s.set_err(format!("invalid session id {id}"));
         };
-        match scene.features(part_opt.as_deref()) {
+        match scene.features_owned(part_opt.as_deref()) {
             Ok((name, feats)) => {
-                let text = feats.summary(name, scene.unit);
+                let text = feats.summary(&name, scene.unit);
                 let payload = json!({
                     "part": name,
                     "unit": scene.unit.symbol(),
@@ -860,6 +1057,101 @@ pub unsafe extern "C" fn sculta_session_features(
             }
             Err(e) => s.set_err(e.to_string()),
         }
+    })
+}
+
+/// Export the current or named part as one exact-size indexed-triangles buffer (`[nv: u32, ni: u32,
+/// positions: f32[nv*3], indices: u32[ni]]`) for WebGL/WebGPU viewers (#820). When `normalize != 0`,
+/// positions are centered and scaled into the unit box in `f64` before narrowing to `f32`.
+///
+/// # Safety
+///
+/// When `part_len > 0`, `part_ptr` must be valid for reads of `part_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn sculta_session_export_indexed_triangles(
+    id: u32,
+    part_ptr: *const u8,
+    part_len: usize,
+    normalize: u32,
+) -> u32 {
+    // SAFETY: Caller upholds the `# Safety` contract for `part_ptr`/`part_len`.
+    let part_opt = match unsafe { read_utf8(part_ptr, part_len) } {
+        Ok(s) if !s.is_empty() => Some(s),
+        Ok(_) => None,
+        Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
+    };
+    STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        let Some(scene) = s.sessions.get(&id) else {
+            return s.set_err(format!("invalid session id {id}"));
+        };
+        let mesh = match scene.merged_mesh(part_opt.as_deref()) {
+            Ok(m) => m,
+            Err(e) => return s.set_err(e.to_string()),
+        };
+        let res = if normalize != 0 {
+            let bb = mesh.aabb();
+            let sz = bb.size();
+            let ext = sz.x.max(sz.y).max(sz.z);
+            let (center, inv) = if ext.is_finite() && ext > 0.0 {
+                (bb.center(), 1.0 / ext)
+            } else {
+                (sculta_core::math::Vec3::ZERO, 1.0)
+            };
+            sculta_core::export::write_indexed_triangles_bytes(&mesh, |p| (p - center) * inv)
+        } else {
+            sculta_core::export::write_indexed_triangles_bytes(&mesh, |p| p)
+        };
+        match res {
+            Ok(bytes) => s.set_ok_bytes(bytes),
+            Err(e) => s.set_err(e),
+        }
+    })
+}
+
+/// Check a caller-supplied flat `u32` buffer of `(face_a, face_b)` pairs with the exact
+/// self-intersection predicate (`1` = intersection proven, `0` = none in listed pairs, #828).
+///
+/// # Safety
+///
+/// When `part_len > 0`, `part_ptr` must be valid for reads of `part_len` bytes. When
+/// `pair_count > 0`, `pairs_ptr` must be valid for reads of `pair_count * 2` `u32` values.
+#[no_mangle]
+pub unsafe extern "C" fn sculta_session_face_pairs_self_intersect(
+    id: u32,
+    part_ptr: *const u8,
+    part_len: usize,
+    pairs_ptr: *const u32,
+    pair_count: usize,
+) -> u32 {
+    // SAFETY: Caller upholds the `# Safety` contract for `part_ptr`/`part_len`.
+    let part_opt = match unsafe { read_utf8(part_ptr, part_len) } {
+        Ok(s) if !s.is_empty() => Some(s),
+        Ok(_) => None,
+        Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
+    };
+    let pairs: Vec<(usize, usize)> = if pair_count == 0 {
+        Vec::new()
+    } else if pairs_ptr.is_null() {
+        return STATE.with(|st| st.borrow_mut().set_err("null pairs pointer".to_string()));
+    } else {
+        // SAFETY: Caller upholds `pairs_ptr` validity for `pair_count * 2` `u32` elements.
+        let raw = unsafe { std::slice::from_raw_parts(pairs_ptr, pair_count * 2) };
+        raw.chunks_exact(2)
+            .map(|c| (c[0] as usize, c[1] as usize))
+            .collect()
+    };
+    STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        let Some(scene) = s.sessions.get(&id) else {
+            return s.set_err(format!("invalid session id {id}"));
+        };
+        let mesh = match scene.merged_mesh(part_opt.as_deref()) {
+            Ok(m) => m,
+            Err(e) => return s.set_err(e.to_string()),
+        };
+        let hit = sculta_core::boolean::face_pairs_self_intersect(&mesh, &pairs);
+        s.set_ok_str(if hit { "true" } else { "false" })
     })
 }
 
