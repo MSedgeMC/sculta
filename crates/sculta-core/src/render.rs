@@ -8695,12 +8695,47 @@ fn svg_blueprint_to_pdf_bytes(svg: &str) -> Vec<u8> {
 
     let mut stream = String::with_capacity(svg.len());
     stream.push_str("1 1 1 rg 0 0 842 595 re f\n");
+    // Group style inheritance: track styles from <g> elements and apply to children
+    #[derive(Default, Clone)]
+    struct GroupStyle {
+        stroke: Option<String>,
+        stroke_width: Option<f64>,
+        stroke_dasharray: Option<String>,
+    }
+
+    let mut group_stack: Vec<GroupStyle> = vec![GroupStyle::default()];
     let mut pos = 0usize;
     while let Some(lt) = svg[pos..].find('<') {
         let abs_lt = pos + lt;
         let Some(gt) = svg[abs_lt..].find('>') else { break };
         let tag = &svg[abs_lt..=abs_lt + gt];
         pos = abs_lt + gt + 1;
+
+        // Handle <g> group elements for style inheritance
+        if tag.starts_with("<g ") || tag == "<g>" {
+            if let Some(stroke) = parse_attr(tag, "stroke") {
+                if stroke != "none" {
+                    group_stack.last_mut().unwrap().stroke = Some(stroke);
+                }
+            }
+            if let Some(sw) = parse_f(tag, "stroke-width") {
+                group_stack.last_mut().unwrap().stroke_width = Some(sw);
+            }
+            if let Some(dash) = parse_attr(tag, "stroke-dasharray") {
+                group_stack.last_mut().unwrap().stroke_dasharray = Some(dash);
+            }
+            // Push new group style for nested groups
+            group_stack.push(GroupStyle {
+                stroke: group_stack.last().unwrap().stroke.clone(),
+                stroke_width: group_stack.last().unwrap().stroke_width,
+                stroke_dasharray: group_stack.last().unwrap().stroke_dasharray.clone(),
+            });
+        } else if tag == "</g>" {
+            // Pop group style when closing group
+            if group_stack.len() > 1 {
+                group_stack.pop();
+            }
+            }
 
         if tag.starts_with("<line ") {
             if let (Some(x1), Some(y1), Some(x2), Some(y2)) = (
@@ -8709,13 +8744,22 @@ fn svg_blueprint_to_pdf_bytes(svg: &str) -> Vec<u8> {
                 parse_f(tag, "x2"),
                 parse_f(tag, "y2"),
             ) {
-                let sw = parse_f(tag, "stroke-width").unwrap_or(1.0) * scale;
-                let (r, g, b) = parse_attr(tag, "stroke")
+                let sw = parse_f(tag, "stroke-width")
+                    .or_else(|| group_stack.last().unwrap().stroke_width)
+                    .unwrap_or(1.0) * scale;
+                let stroke = parse_attr(tag, "stroke")
+                    .or_else(|| group_stack.last().unwrap().stroke.clone())
+                    .filter(|s| s != "none");
+                let (r, g, b) = stroke
                     .as_deref()
                     .map_or((0.1, 0.1, 0.1), parse_rgb);
-                let dashed = tag.contains("stroke-dasharray=");
+                let dashed = tag.contains("stroke-dasharray=")
+                    || group_stack.last().unwrap().stroke_dasharray.is_some();
                 if dashed {
-                    stream.push_str("[3 2] 0 d ");
+                    let dash = parse_attr(tag, "stroke-dasharray")
+                        .or_else(|| group_stack.last().unwrap().stroke_dasharray.clone())
+                        .unwrap_or("[3 2]".to_string());
+                    stream.push_str(&format!("[{dash}] 0 d "));
                 } else {
                     stream.push_str("[] 0 d ");
                 }
@@ -8734,7 +8778,9 @@ fn svg_blueprint_to_pdf_bytes(svg: &str) -> Vec<u8> {
                 parse_f(tag, "width"),
                 parse_f(tag, "height"),
             ) {
-                let sw = parse_f(tag, "stroke-width").unwrap_or(1.0) * scale;
+                let sw = parse_f(tag, "stroke-width")
+                    .or_else(|| group_stack.last().unwrap().stroke_width)
+                    .unwrap_or(1.0) * scale;
                 let rx = tx(x);
                 let ry = ty(y + h);
                 let rw = w * scale;
@@ -8766,7 +8812,9 @@ fn svg_blueprint_to_pdf_bytes(svg: &str) -> Vec<u8> {
                     })
                     .collect();
                 if pts.len() >= 2 {
-                    let sw = parse_f(tag, "stroke-width").unwrap_or(1.0) * scale;
+                    let sw = parse_f(tag, "stroke-width")
+                    .or_else(|| group_stack.last().unwrap().stroke_width)
+                    .unwrap_or(1.0) * scale;
                     let (r, g, b) = parse_attr(tag, "stroke")
                         .as_deref()
                         .map_or((0.15, 0.39, 0.92), parse_rgb);
