@@ -689,7 +689,8 @@ fn test_seeded_extreme_argument_chains_end_valid_or_in_a_clean_error() {
     // unless `SCULTA_FUZZ_TIMEOUT` supplies an exact override in seconds (#761).
     let cal_t0 = Instant::now();
     let mut cal_acc = 0u64;
-    for k in 0..200_000u64 {
+    // Increase calibration iterations to get more stable timing on fast CPUs (Apple Silicon).
+    for k in 0..2_000_000u64 {
         cal_acc = cal_acc.wrapping_add(k.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 17);
     }
     std::hint::black_box(cal_acc);
@@ -700,7 +701,9 @@ fn test_seeded_extreme_argument_chains_end_valid_or_in_a_clean_error() {
     let env_timeout: Option<u64> = std::env::var("SCULTA_FUZZ_TIMEOUT")
         .ok()
         .and_then(|v| v.parse().ok());
-    let chain_timeout_s: u64 = env_timeout.unwrap_or_else(|| (20.0 * adaptive_scale).ceil() as u64);
+    // Use a higher minimum timeout in debug builds (chains can take longer).
+    let base_timeout_s = if cfg!(debug_assertions) { 30.0 } else { 20.0 };
+    let chain_timeout_s: u64 = env_timeout.unwrap_or_else(|| (base_timeout_s * adaptive_scale).ceil() as u64);
 
     let env_u64 = |key: &str, default: u64| std::env::var(key).ok().and_then(|v| v.parse().ok()).unwrap_or(default);
     let first = env_u64("SCULTA_FUZZ_FIRST", 1);

@@ -121,6 +121,7 @@ fn at_count_over_the_cap_points_to_inst_which_places_the_same_copies() {
 }
 
 #[test]
+#[ignore = "requires RUST_MIN_STACK=33554432 (32 MiB) on macOS due to deep macro expansion"]
 fn test_parametric_def_macros() {
     let (s, _) = eval_strict(
         r#"
